@@ -128,8 +128,16 @@ cam first passed a long-lived `claude setup-token` token as `CLAUDE_CODE_OAUTH_T
 Order (first match wins):
 
 1. `CAM_ACCOUNT` environment variable: an account name, or `system`. The value is trimmed, and an empty or blank value counts as unset.
-2. Nearest `.claude-account`, from the current directory up to `/`. The walk starts from the physical current directory (`getcwd`), not `$PWD`, so inside a symlinked folder it walks the target's parents.
+2. Nearest `.claude-account`, from the current directory up to `/`. The walk starts from the physical current directory (`getcwd`), not `$PWD`, so inside a symlinked folder it walks the target's parents. A linked git worktree goes by its repo (below).
 3. Nothing: **`system`**. Run the real `claude` with the environment untouched.
+
+**Linked git worktrees** (2026-12-08). At the top of a linked worktree, the walk goes on from its repo's main checkout, or from the repo's own folder when it's bare, instead of from the worktree's parents. A marker inside the worktree still comes first.
+- Why: Herdr keeps its worktrees in `~/.herdr/worktrees/<repo>/<name>`, and other tools park them outside the repo too, where the folders above don't say whose repo it is. Walking up from there missed the repo's marker, so every Herdr worktree ran as `system`, or as a home-folder marker's account. Claude Code's own worktrees, in the repo's `.claude/worktrees/<name>`, already found the repo's marker, and find the same one now.
+- The worktree's parents are skipped, not tried after the repo: the repo's walk already reaches the home folder, and a worktree should run as its repo does wherever it's kept.
+- cam reads git's files and runs no `git`, since `which --short` runs at every prompt. The worktree's `.git` is a file, `gitdir: <path>` (absolute, or relative to the worktree with git 2.48's `worktree.useRelativePaths`), naming its folder in the repo's `.git/worktrees`. That folder's `commondir` names the repo's `.git`. A submodule's `.git` file names a folder without `commondir`, so a submodule is walked as before, and so is a worktree whose repo is gone.
+- The walk goes to a repo once at most. A repo kept inside another linked worktree doesn't lead on to that one's repo, since two worktrees could each hold the other's repo and loop.
+- `which` says when it went there: `work (from /Users/me/Work/.claude-account; this git worktree follows its repo at /Users/me/Work/api)`. `unuse`'s hint and `remove`'s note take the same walk.
+- Tried on 2026-12-08 with git 2.54 on macOS: `which` in worktrees that Herdr 0.9.5 and Claude Code had made gave each its repo's account, where the old walk gave `system` for Herdr's. A `claude` in a Herdr pane wasn't started *(verify the label)*. A test makes worktrees with the real `git`, and CI runs it on each OS.
 
 There's no `default` in the config. A marker in the home folder (`cam use work --dir ~`) does the same job for everything under it, and `which` shows where it came from.
 
@@ -408,7 +416,7 @@ cam comes with a skill for Claude Code, `skills/cam/SKILL.md`, the common way fo
   - Variables switch on the other cases: `FAKE_LOGIN=fail` or `nothing`, `FAKE_LOGOUT=fail`, `FAKE_EMAIL` and `FAKE_EXPIRES`.
 - Ctrl-C during `add` was checked by hand, by sending SIGINT to the process group the way a terminal does: cam logged out and deleted the dir.
 - The sandbox clears the environment and sets its own `HOME`, `USERPROFILE` (the home dir on Windows) and `PATH`, so the real `~/.claude`, the real `claude` and the real Keychain are out of reach.
-- **Resolution unit tests** on temp directory trees: nearest wins, `system` overrides a parent, env beats file, invalid or unknown names fail.
+- **Resolution unit tests** on temp directory trees: nearest wins, `system` overrides a parent, env beats file, invalid or unknown names fail, and a linked worktree goes by its repo, laid out as git does it. One end-to-end test runs the real `git worktree add`, with no user or system git config.
 - **Sharing (M8):** only the chosen groups are linked, links are topped up on launch, a real file is never replaced at launch and `exec` warns about it, `share` moves the account's copies aside and never deletes, `unshare` removes only links (or leaves copies with `--copy`), and `remove` never follows one, so the shared targets survive. Every group syntax parses to the same list. Tests choose through `--share`, `--yes` and a stdin that isn't a terminal. The picker itself isn't driven by tests: it was tried by hand through a pseudo-terminal (2026-11-23), for `add` and `share`: ticking, unticking a shared group, Enter with no change, the question before moving copies aside, and Esc.
 - **PATH discovery** and **plain `claude` end to end:** fake `claude` scripts, cam's link earlier on PATH, `argv[0]` really `claude`, and `init` refusing a real `claude` in the shim dir. `init`'s code is run in a real bash 3.2 (`--norc`) and zsh (`-f`, with and without `compinit`): afterwards `claude` resolves to the link and runs the fake `claude` as the folder's account.
 - **`remove`'s question** isn't driven by tests, whose stdin isn't a terminal: they cover the refusal without `--yes`. It was tried by hand through a pseudo-terminal.

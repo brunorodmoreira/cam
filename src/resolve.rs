@@ -2,6 +2,7 @@
 //!
 //! 1. `CAM_ACCOUNT` (a name, or `system`).
 //! 2. The nearest `.claude-account`, from the current directory up to `/`.
+//!    A linked git worktree goes by its repo (see [`marker::find`]).
 //! 3. Nothing: `system`, Claude Code's own setup.
 //!
 //! Unknown or invalid names are hard errors; resolution never falls back to
@@ -41,14 +42,25 @@ impl fmt::Display for Origin {
 pub struct Resolution {
     pub selection: Selection,
     pub origin: Origin,
+    /// The repo the marker walk went on from, when it started in a linked
+    /// git worktree with no marker of its own.
+    pub repo: Option<PathBuf>,
 }
 
 impl fmt::Display for Resolution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.origin {
-            Origin::Nothing => write!(f, "{} ({})", self.selection, self.origin),
-            origin => write!(f, "{} (from {origin})", self.selection),
+            Origin::Nothing => write!(f, "{} ({}", self.selection, self.origin)?,
+            origin => write!(f, "{} (from {origin}", self.selection)?,
         }
+        if let Some(repo) = &self.repo {
+            write!(
+                f,
+                "; this git worktree follows its repo at {}",
+                repo.display()
+            )?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -68,17 +80,21 @@ pub fn resolve(
     cwd: &Path,
     config_path: &Path,
 ) -> Result<Resolution, Error> {
-    let (name, origin) = match env_account.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => (name.to_owned(), Origin::Env),
-        None => match marker::find(cwd)? {
-            Some((path, name)) => (name, Origin::Marker(path)),
-            None => {
-                return Ok(Resolution {
-                    selection: Selection::System,
-                    origin: Origin::Nothing,
-                });
+    let (name, origin, repo) = match env_account.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => (name.to_owned(), Origin::Env, None),
+        None => {
+            let lookup = marker::find(cwd)?;
+            match lookup.marker {
+                Some((path, name)) => (name, Origin::Marker(path), lookup.repo),
+                None => {
+                    return Ok(Resolution {
+                        selection: Selection::System,
+                        origin: Origin::Nothing,
+                        repo: lookup.repo,
+                    });
+                }
             }
-        },
+        }
     };
     let Some(selection) = Selection::parse(&name) else {
         return Err(Error::InvalidName { name, origin });
@@ -99,7 +115,11 @@ pub fn resolve(
             });
         }
     }
-    Ok(Resolution { selection, origin })
+    Ok(Resolution {
+        selection,
+        origin,
+        repo,
+    })
 }
 
 #[cfg(test)]
@@ -118,6 +138,7 @@ mod tests {
         Resolution {
             selection: Selection::Account(name.into()),
             origin,
+            repo: None,
         }
     }
 
@@ -125,6 +146,7 @@ mod tests {
         Resolution {
             selection: Selection::System,
             origin,
+            repo: None,
         }
     }
 
@@ -280,6 +302,50 @@ mod tests {
         ));
     }
 
+    // --- Linked git worktrees ---
+
+    #[test]
+    fn a_worktree_kept_elsewhere_gets_its_repos_account() {
+        let tree = Tree::new();
+        let config = tree.config(CONFIG);
+        tree.marker("", "personal\n");
+        let work = tree.marker("work", "work\n");
+        let top = tree.worktree("work/repo", "parked/repo/wt");
+        assert_eq!(
+            resolve(None, &top, &config).unwrap(),
+            Resolution {
+                repo: Some(tree.root.join("work/repo")),
+                ..account("work", Origin::Marker(work))
+            }
+        );
+    }
+
+    #[test]
+    fn a_worktree_whose_repo_has_no_marker_is_system() {
+        let tree = Tree::new();
+        let config = tree.config(CONFIG);
+        let top = tree.worktree("code/repo", "parked/wt");
+        assert_eq!(
+            resolve(None, &top, &config).unwrap(),
+            Resolution {
+                repo: Some(tree.root.join("code/repo")),
+                ..system(Origin::Nothing)
+            }
+        );
+    }
+
+    #[test]
+    fn env_beats_a_worktrees_repo() {
+        let tree = Tree::new();
+        let config = tree.config(CONFIG);
+        tree.marker("work", "work\n");
+        let top = tree.worktree("work/repo", "parked/wt");
+        assert_eq!(
+            resolve(Some("oss"), &top, &config).unwrap(),
+            account("oss", Origin::Env)
+        );
+    }
+
     // --- Step 1: CAM_ACCOUNT ---
 
     #[test]
@@ -419,12 +485,26 @@ mod tests {
             ),
             (system(Origin::Env), "system (from CAM_ACCOUNT)"),
             (
-                system(Origin::Marker(marker)),
+                system(Origin::Marker(marker.clone())),
                 "system (from /w/.claude-account)",
             ),
             (
                 system(Origin::Nothing),
                 "system (no CAM_ACCOUNT or .claude-account)",
+            ),
+            (
+                Resolution {
+                    repo: Some(PathBuf::from("/w/repo")),
+                    ..account("work", Origin::Marker(marker.clone()))
+                },
+                "work (from /w/.claude-account; this git worktree follows its repo at /w/repo)",
+            ),
+            (
+                Resolution {
+                    repo: Some(PathBuf::from("/w/repo")),
+                    ..system(Origin::Nothing)
+                },
+                "system (no CAM_ACCOUNT or .claude-account; this git worktree follows its repo at /w/repo)",
             ),
         ];
         for (resolution, expected) in cases {

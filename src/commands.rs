@@ -896,7 +896,8 @@ pub fn remove(name: &str, yes: bool, config_path: &Path) -> Result<()> {
     }
     let here = current_dir()
         .ok()
-        .and_then(|cwd| marker::find(&cwd).ok().flatten());
+        .and_then(|cwd| marker::find(&cwd).ok())
+        .and_then(|lookup| lookup.marker);
     match here {
         Some((path, marked)) if marked == name => note(format_args!(
             "{} names {name}, so `claude` stops with an error under it until you change it with `cam use`",
@@ -1384,7 +1385,9 @@ pub fn unuse(dir: Option<&Path>) -> Result<()> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut message = format!("no {FILE_NAME} in {}", dir.display());
-            if let Some(nearest) = dir.parent().and_then(marker::nearest) {
+            // From `dir` itself, which has none, so that the top of a git
+            // worktree leads to its repo's marker.
+            if let Some(nearest) = marker::nearest(&dir) {
                 let parent = nearest.parent().unwrap_or(&dir);
                 message.push_str(&format!(
                     "\nhint: the nearest one is {}; pass --dir {} to remove it",

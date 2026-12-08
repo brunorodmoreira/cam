@@ -25,6 +25,7 @@ Each account is logged in with Claude Code's own login, and cam never sees a cre
 
 - `cam use <name>` writes `.claude-account` in the current folder, and `--dir <dir>` writes it in another one. It covers that folder and every folder below it, and replaces a marker that's already there.
 - `cam use system --dir <dir>` gives a subtree Claude Code's own setup.
+- A linked git worktree uses its repo's account wherever it's kept, such as in `~/.herdr/worktrees`: cam looks from the repo's main checkout once the worktree itself has no marker.
 - `cam unuse [--dir <dir>]` removes the marker in that folder only. If the folder has none, it fails and names the nearest marker above.
 - One marker above many repos, such as in `~/Work`, usually beats one per repo. A marker inside a git repository is the user's file, not the repo's: ask before writing one there, and never commit it unless the user wants that.
 - For one run only, `CAM_ACCOUNT=<name> claude …` beats any marker. `CAM_ACCOUNT=system claude` runs Claude Code untouched.

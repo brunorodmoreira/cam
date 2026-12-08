@@ -796,6 +796,7 @@ mod tests {
         let ok = here(Ok(Resolution {
             selection: Selection::Account("work".to_owned()),
             origin: Origin::Env,
+            repo: None,
         }));
         assert_eq!(ok, Check::new(Status::Ok, "here: work (from CAM_ACCOUNT)"));
         let err = here(Err(Error::UnknownAccount {

@@ -5,7 +5,7 @@
 First match wins:
 
 1. The `CAM_ACCOUNT` environment variable: an account name, or `system`.
-2. The nearest `.claude-account`, from the current folder up to `/`.
+2. The nearest `.claude-account`, from the current folder up to `/`. A git worktree goes by its repo (see below).
 3. Nothing: `system`. `claude` runs untouched, with Claude Code's own setup in `~/.claude` and your usual `/login`.
 
 ```
@@ -22,6 +22,15 @@ $ cd ~/Work/client/api && cam which
 work (from /Users/me/Work/.claude-account)
 $ cd ~/Work/oss/tool && cam which
 system (from /Users/me/Work/oss/.claude-account)
+```
+
+### Git worktrees
+
+A linked git worktree uses its repo's account, wherever it's kept. From the top of the worktree, cam goes on looking from the repo's main checkout instead of the worktree's own parents. So the worktrees Herdr keeps in `~/.herdr/worktrees` get the account of their repo, and so do those made with `git worktree add ../somewhere`. A marker inside the worktree still comes first.
+
+```console
+$ cd ~/.herdr/worktrees/api/fix-login && cam which
+work (from /Users/me/Work/.claude-account; this git worktree follows its repo at /Users/me/Work/api)
 ```
 
 ## The marker file
