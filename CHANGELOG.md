@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.8](https://github.com/brunorodmoreira/cam/compare/v0.1.7...v0.1.8) - 2026-12-09
+
+### Fixed
+
+- Give a git worktree its repo's account wherever it's kept, such as Herdr's ([#28](https://github.com/brunorodmoreira/cam/pull/28))
+
 ## [0.1.7](https://github.com/brunorodmoreira/cam/compare/v0.1.6...v0.1.7) - 2026-11-28
 
 ### Added
