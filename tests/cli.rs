@@ -140,7 +140,15 @@ impl Sandbox {
     /// Runs the real `git` in `dir`, without the user's or the system's
     /// git config.
     fn git(&self, dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let mut git = std::process::Command::new("git");
+        // Nor the variables that point git at another repo, such as the
+        // `GIT_DIR` and `GIT_INDEX_FILE` of a git hook that runs the tests.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+                git.env_remove(name);
+            }
+        }
+        let status = git
             .current_dir(dir)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))

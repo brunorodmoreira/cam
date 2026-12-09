@@ -279,6 +279,25 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_of_a_repo_with_its_git_dir_elsewhere_walks_its_own_parents() {
+        // `git init --separate-git-dir`: the repo's `.git` doesn't say where
+        // the checkout is, so the worktree's parents are all there is.
+        let tree = Tree::new();
+        let work = tree.marker("work", "work\n");
+        let admin = tree.dir("storage/gitdata/worktrees/wt");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let top = tree.dir("work/repo/.claude/worktrees/wt");
+        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        assert_eq!(
+            find(&top).unwrap(),
+            Lookup {
+                marker: Some((work, "work".into())),
+                repo: None,
+            }
+        );
+    }
+
+    #[test]
     fn the_walk_goes_to_a_repo_once() {
         // `second`'s main checkout is inside a linked worktree of `first`.
         // Going on to `first` as well could loop: two worktrees can each

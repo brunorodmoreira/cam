@@ -12,26 +12,64 @@ use std::path::{Path, PathBuf};
 use crate::platform;
 
 /// The repo that `dir` is a linked worktree of, when `dir` is the top of
-/// one: its main checkout, or the repo's own folder when it's bare.
+/// one: the folder that holds the repo's `.git`, or the repo itself when
+/// it's bare.
 ///
 /// The top of a linked worktree has a `.git` file, `gitdir: <path>`, naming
 /// its folder in the repo's `.git/worktrees`. That folder has a `commondir`
 /// file naming the repo's `.git`. A submodule's `.git` file names a folder
 /// with no `commondir`, so it isn't one. `None` too when the repo is gone,
-/// which leaves git as lost as cam.
+/// which leaves git as lost as cam, and when the repo's `.git` is kept apart
+/// from its checkout (`git init --separate-git-dir`, or a submodule's
+/// `.git/modules/<name>`), since nothing there says where the checkout is.
+/// The walk then goes on through the worktree's own parents.
 pub fn repo(dir: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(dir.join(".git")).ok()?;
+    let text = read_file(&dir.join(".git"))?;
     let git_dir = dir.join(
         text.strip_prefix("gitdir: ")?
             .trim_end_matches(['\n', '\r']),
     );
-    let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common = read_file(&git_dir.join("commondir"))?;
     let common =
         platform::canonicalize(&git_dir.join(common.trim_end_matches(['\n', '\r']))).ok()?;
+    if read_file(&common.join("config")).is_some_and(|config| is_bare(&config)) {
+        return Some(common);
+    }
     match common.file_name() {
         Some(name) if name == ".git" => common.parent().map(Path::to_owned),
-        _ => Some(common),
+        _ => None,
     }
+}
+
+/// The text of `path` when it's a file, and not, say, a pipe, which would
+/// keep the read waiting.
+fn read_file(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// Whether a repo's `config` makes it bare: `bare` in its `[core]`
+/// section, which `git init` and `git clone` always write. The last one
+/// counts, as in git. A key with no `=` is true.
+fn is_bare(config: &str) -> bool {
+    let mut core = false;
+    let mut bare = false;
+    for line in config.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+        if let Some(section) = line.strip_prefix('[') {
+            let name = section.split(']').next().unwrap_or_default();
+            core = name.trim().eq_ignore_ascii_case("core");
+        } else if core {
+            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+            if key.trim().eq_ignore_ascii_case("bare") {
+                let value = value.trim().to_ascii_lowercase();
+                bare = matches!(value.as_str(), "true" | "yes" | "on" | "1");
+            }
+        }
+    }
+    bare
 }
 
 #[cfg(test)]
@@ -62,11 +100,47 @@ mod tests {
     #[test]
     fn a_bare_repo_is_its_own_folder() {
         let tree = Tree::new();
-        let admin = tree.dir("project/.bare/worktrees/wt");
-        fs::write(admin.join("commondir"), "../..\n").unwrap();
-        let top = tree.dir("project/wt");
-        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-        assert_eq!(repo(&top), Some(tree.root.join("project/.bare")));
+        for repo_dir in ["project/.bare", "other/.git"] {
+            let admin = tree.dir(&format!("{repo_dir}/worktrees/wt"));
+            fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let config = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n";
+            fs::write(tree.root.join(repo_dir).join("config"), config).unwrap();
+            let top = tree.dir(&format!("{repo_dir}-wt"));
+            fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+            assert_eq!(repo(&top), Some(tree.root.join(repo_dir)), "{repo_dir}");
+        }
+    }
+
+    #[test]
+    fn a_repo_whose_git_dir_is_kept_apart_leads_nowhere() {
+        // `git init --separate-git-dir storage/gitdata`, and a submodule's
+        // `.git/modules/<name>`: not bare, and not where the checkout is.
+        let tree = Tree::new();
+        for repo_dir in ["storage/gitdata", "super/.git/modules/sub"] {
+            let admin = tree.dir(&format!("{repo_dir}/worktrees/wt"));
+            fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let config = "[core]\n\tbare = false\n";
+            fs::write(tree.root.join(repo_dir).join("config"), config).unwrap();
+            let top = tree.dir(&format!("parked/{}", repo_dir.replace('/', "-")));
+            fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+            assert_eq!(repo(&top), None, "{repo_dir}");
+        }
+    }
+
+    #[test]
+    fn bare_is_read_from_the_core_section() {
+        assert!(is_bare("[core]\n\tbare = true\n"));
+        assert!(is_bare("[CORE]\nBare=Yes\n"));
+        assert!(is_bare("[core] ; git's own\n  bare = on # set by init\n"));
+        assert!(is_bare("[core]\n\tbare\n"));
+        assert!(is_bare("[core]\nbare = false\n[core]\nbare = true\n"));
+        assert!(!is_bare("[core]\n\tbare = false\n"));
+        assert!(!is_bare("[core]\nbare = true\nbare = false\n"));
+        assert!(!is_bare(
+            "[core]\n\tfilemode = true\n[other]\n\tbare = true\n"
+        ));
+        assert!(!is_bare("[core]\n# bare = true\n"));
+        assert!(!is_bare(""));
     }
 
     #[test]
@@ -86,6 +160,17 @@ mod tests {
         let odd = tree.dir("odd");
         fs::write(odd.join(".git"), "not a gitdir line\n").unwrap();
         assert_eq!(repo(&odd), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_read() {
+        let tree = Tree::new();
+        let dir = tree.dir("piped");
+        let fifo = std::ffi::CString::new(dir.join(".git").to_str().unwrap()).unwrap();
+        // SAFETY: a valid, NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(repo(&dir), None);
     }
 
     #[test]
