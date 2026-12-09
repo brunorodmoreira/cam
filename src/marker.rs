@@ -303,6 +303,27 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_of_a_bare_repo_finds_the_repos_marker() {
+        // Kept apart from the repo, so only knowing it's bare, even with
+        // `bare = "true"` quoted, leads to the marker.
+        let tree = Tree::new();
+        let project = tree.marker("project", "work\n");
+        let admin = tree.dir("project/.bare/worktrees/wt");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let config = "[core]\n\tbare = \"true\"\n";
+        fs::write(tree.root.join("project/.bare/config"), config).unwrap();
+        let top = tree.dir("parked/wt");
+        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        assert_eq!(
+            find(&top).unwrap(),
+            Lookup {
+                marker: Some((project, "work".into())),
+                repo: Some(tree.root.join("project/.bare")),
+            }
+        );
+    }
+
+    #[test]
     fn the_walk_goes_to_a_repo_once() {
         // `second`'s main checkout is inside a linked worktree of `first`.
         // Going on to `first` as well could loop: two worktrees can each
