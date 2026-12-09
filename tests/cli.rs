@@ -137,6 +137,28 @@ impl Sandbox {
         fake_login(&self.home().join(".claude.json"), email);
     }
 
+    /// Runs the real `git` in `dir`, without the user's or the system's
+    /// git config.
+    fn git(&self, dir: &Path, args: &[&str]) {
+        let mut git = std::process::Command::new("git");
+        // Nor the variables that point git at another repo, such as the
+        // `GIT_DIR` and `GIT_INDEX_FILE` of a git hook that runs the tests.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+                git.env_remove(name);
+            }
+        }
+        let status = git
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.home())
+            .status()
+            .expect("git is needed for the worktree tests");
+        assert!(status.success(), "git {args:?} failed with {status}");
+    }
+
     /// What the fake `claude` was asked to do, one line per `auth` call.
     fn log(&self) -> String {
         fs::read_to_string(self.root.join("claude.log")).unwrap_or_default()
@@ -381,6 +403,53 @@ fn which_env_beats_marker() {
         .assert()
         .success()
         .stdout("personal (from CAM_ACCOUNT)\n");
+}
+
+#[test]
+fn which_follows_a_git_worktree_to_its_repo() {
+    let sb = Sandbox::new();
+    sb.marker("", "personal\n");
+    let work = sb.marker("work", "work\n");
+    let repo = sb.dir("work/repo");
+    sb.git(&repo, &["init", "-q"]);
+    let who = ["-c", "user.name=cam", "-c", "user.email=cam@example.com"];
+    sb.git(
+        &repo,
+        &[&who[..], &["commit", "-q", "--allow-empty", "-m", "first"]].concat(),
+    );
+    // Kept outside the repo, as Herdr keeps them, and inside it, as
+    // Claude Code does.
+    let outside = under(&sb.root, "parked/repo/feature");
+    let inside = under(&repo, ".claude/worktrees/other");
+    for (path, branch) in [(&outside, "feature"), (&inside, "other")] {
+        let path = path.to_str().unwrap();
+        sb.git(&repo, &["worktree", "add", "-q", "-b", branch, path]);
+    }
+    for top in [&outside, &inside] {
+        let src = top.join("src");
+        fs::create_dir(&src).unwrap();
+        sb.cam(&src).arg("which").assert().success().stdout(format!(
+            "work (from {}; this git worktree follows its repo at {})\n",
+            work.display(),
+            repo.display()
+        ));
+    }
+    sb.cam(&outside)
+        .args(["which", "--short"])
+        .assert()
+        .success()
+        .stdout("work\n");
+    // `unuse` at the worktree's top points to the marker that applies.
+    sb.cam(&outside)
+        .arg("unuse")
+        .assert()
+        .code(1)
+        .stderr(format!(
+            "cam: no .claude-account in {}\nhint: the nearest one is {}; pass --dir {} to remove it\n",
+            outside.display(),
+            work.display(),
+            sb.dir("work").display()
+        ));
 }
 
 #[test]

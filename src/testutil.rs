@@ -35,6 +35,17 @@ impl Tree {
         path
     }
 
+    /// Lays out `root/at` as a linked git worktree of a repo at `root/repo`,
+    /// as `git worktree add` does, and returns `root/at`.
+    pub fn worktree(&self, repo: &str, at: &str) -> PathBuf {
+        let name = at.rsplit('/').next().unwrap();
+        let admin = self.dir(&format!("{repo}/.git/worktrees/{name}"));
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let top = self.dir(at);
+        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        top
+    }
+
     /// Writes the config file and returns its path.
     pub fn config(&self, toml: &str) -> PathBuf {
         let path = self.root.join("config.toml");

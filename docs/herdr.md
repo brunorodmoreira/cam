@@ -6,6 +6,8 @@
 
 There's nothing to install. When plain `claude` or `cam exec` runs an account in a Herdr pane, Herdr shows that pane's agent as `claude · work`. A `claude` that runs as `system` stays `claude`, and the label goes when `claude` exits.
 
+A worktree that Herdr makes, in `~/.herdr/worktrees/<repo>/<name>`, uses its repo's account (see [Git worktrees](configuration.md#git-worktrees)). That takes a cam newer than 0.1.7, which looked only above `~/.herdr/worktrees` and so missed the repo's marker.
+
 ## The accounts popup
 
 cam's Herdr plugin opens a popup in the focused pane's folder. It says which account applies there and why, then offers to:

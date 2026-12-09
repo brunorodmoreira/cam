@@ -24,6 +24,7 @@ mod shim;
 mod skill;
 #[cfg(test)]
 mod testutil;
+mod worktree;
 
 use std::env;
 use std::ffi::OsString;

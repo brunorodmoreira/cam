@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::account::Selection;
 use crate::error::Error;
+use crate::worktree;
 
 pub const FILE_NAME: &str = ".claude-account";
 
@@ -22,15 +23,20 @@ pub fn parse(text: &str) -> Option<&str> {
 /// marker that exists but can't be read or names nothing is an error, never
 /// skipped.
 pub fn read(path: &Path) -> Result<Option<String>, Error> {
+    let error = |source| Error::Read {
+        path: path.to_owned(),
+        source,
+    };
+    // Something else at the path, such as a folder or a pipe, which would
+    // keep the read waiting, is an unusable marker.
+    match fs::metadata(path) {
+        Ok(found) if !found.is_file() => return Err(error(io::Error::other("not a file"))),
+        _ => {}
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(Error::Read {
-                path: path.to_owned(),
-                source,
-            });
-        }
+        Err(source) => return Err(error(source)),
     };
     let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8 {
         path: path.to_owned(),
@@ -43,21 +49,84 @@ pub fn read(path: &Path) -> Result<Option<String>, Error> {
     }
 }
 
-/// The nearest marker from `start` up to `/`, with the raw name it contains.
-pub fn find(start: &Path) -> Result<Option<(PathBuf, String)>, Error> {
-    for dir in start.ancestors() {
-        let path = dir.join(FILE_NAME);
-        if let Some(name) = read(&path)? {
-            return Ok(Some((path, name)));
-        }
-    }
-    Ok(None)
+/// The folders a marker is looked for in, nearest first: `start` and its
+/// parents, up to `/`. From the top of a linked git worktree, though, the
+/// walk goes on from the worktree's repo rather than from the folder the
+/// worktree is kept in, such as `~/.herdr/worktrees/<repo>`. So a worktree
+/// gets its repo's account, and a marker in the home folder doesn't come
+/// first. It goes to a repo once at most.
+struct Walk {
+    start: Option<PathBuf>,
+    last: Option<PathBuf>,
+    /// The repo the walk went on from, once it has.
+    repo: Option<PathBuf>,
 }
 
-/// The path of the nearest marker from `start` up to `/`, without reading it.
+impl Walk {
+    fn new(start: &Path) -> Self {
+        Self {
+            start: Some(start.to_owned()),
+            last: None,
+            repo: None,
+        }
+    }
+}
+
+impl Iterator for Walk {
+    type Item = PathBuf;
+
+    fn next(&mut self) -> Option<PathBuf> {
+        let dir = match self.start.take() {
+            Some(start) => start,
+            // Looked at only once the caller has found no marker in `last`,
+            // so `repo` is set only when the walk really went there.
+            None => {
+                let last = self.last.take()?;
+                match self.repo.is_none().then(|| worktree::repo(&last)) {
+                    Some(Some(repo)) => {
+                        self.repo = Some(repo.clone());
+                        repo
+                    }
+                    _ => last.parent()?.to_owned(),
+                }
+            }
+        };
+        self.last = Some(dir.clone());
+        Some(dir)
+    }
+}
+
+/// What [`find`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Lookup {
+    /// The nearest marker, with the raw name it contains.
+    pub marker: Option<(PathBuf, String)>,
+    /// The repo the walk went on from, when it started in a linked git
+    /// worktree with no marker of its own.
+    pub repo: Option<PathBuf>,
+}
+
+/// The nearest marker from `start` up (see [`Walk`]).
+pub fn find(start: &Path) -> Result<Lookup, Error> {
+    let mut walk = Walk::new(start);
+    let mut marker = None;
+    for dir in walk.by_ref() {
+        let path = dir.join(FILE_NAME);
+        if let Some(name) = read(&path)? {
+            marker = Some((path, name));
+            break;
+        }
+    }
+    Ok(Lookup {
+        marker,
+        repo: walk.repo,
+    })
+}
+
+/// The path of the nearest marker from `start` up (see [`Walk`]), without
+/// reading it.
 pub fn nearest(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
+    Walk::new(start)
         .map(|dir| dir.join(FILE_NAME))
         .find(|path| path.exists())
 }
@@ -123,7 +192,7 @@ mod tests {
         let tree = Tree::new();
         let marker = tree.marker("work", "work\n");
         assert_eq!(
-            find(&tree.dir("work")).unwrap(),
+            find(&tree.dir("work")).unwrap().marker,
             Some((marker, "work".into()))
         );
     }
@@ -133,7 +202,7 @@ mod tests {
         let tree = Tree::new();
         let marker = tree.marker("work", "work\n");
         assert_eq!(
-            find(&tree.dir("work/a/b/c")).unwrap(),
+            find(&tree.dir("work/a/b/c")).unwrap().marker,
             Some((marker, "work".into()))
         );
     }
@@ -144,7 +213,7 @@ mod tests {
         tree.marker("", "personal\n");
         let inner = tree.marker("work", "work\n");
         assert_eq!(
-            find(&tree.dir("work/repo")).unwrap(),
+            find(&tree.dir("work/repo")).unwrap().marker,
             Some((inner, "work".into()))
         );
     }
@@ -152,7 +221,125 @@ mod tests {
     #[test]
     fn find_nothing() {
         let tree = Tree::new();
-        assert_eq!(find(&tree.dir("a/b")).unwrap(), None);
+        assert_eq!(find(&tree.dir("a/b")).unwrap(), Lookup::default());
+    }
+
+    #[test]
+    fn a_worktree_goes_by_its_repo_not_the_folder_it_is_kept_in() {
+        let tree = Tree::new();
+        tree.marker("", "personal\n");
+        tree.marker("parked", "oss\n");
+        let work = tree.marker("work", "work\n");
+        let top = tree.worktree("work/repo", "parked/repo/wt");
+        assert_eq!(
+            find(&top.join("src")).unwrap(),
+            Lookup {
+                marker: Some((work, "work".into())),
+                repo: Some(tree.root.join("work/repo")),
+            }
+        );
+        assert_eq!(
+            nearest(&top.join("src")),
+            Some(tree.root.join("work").join(FILE_NAME))
+        );
+    }
+
+    #[test]
+    fn a_marker_in_the_worktree_comes_first() {
+        let tree = Tree::new();
+        tree.marker("work", "work\n");
+        let top = tree.worktree("work/repo", "parked/wt");
+        let own = tree.marker("parked/wt", "personal\n");
+        assert_eq!(
+            find(&tree.dir("parked/wt/src")).unwrap(),
+            Lookup {
+                marker: Some((own, "personal".into())),
+                repo: None,
+            }
+        );
+        assert_eq!(nearest(&top), Some(top.join(FILE_NAME)));
+    }
+
+    #[test]
+    fn a_worktree_with_no_marker_anywhere_says_where_it_looked() {
+        let tree = Tree::new();
+        let top = tree.worktree("code/repo", "parked/wt");
+        assert_eq!(
+            find(&top).unwrap(),
+            Lookup {
+                marker: None,
+                repo: Some(tree.root.join("code/repo")),
+            }
+        );
+        assert_eq!(nearest(&top), None);
+    }
+
+    #[test]
+    fn a_worktree_inside_its_repo_finds_the_same_marker() {
+        // Claude Code's `.claude/worktrees/<name>`.
+        let tree = Tree::new();
+        let work = tree.marker("work", "work\n");
+        let top = tree.worktree("work/repo", "work/repo/.claude/worktrees/wt");
+        assert_eq!(find(&top).unwrap().marker, Some((work, "work".into())));
+    }
+
+    #[test]
+    fn a_worktree_of_a_repo_with_its_git_dir_elsewhere_walks_its_own_parents() {
+        // `git init --separate-git-dir`: the repo's `.git` doesn't say where
+        // the checkout is, so the worktree's parents are all there is.
+        let tree = Tree::new();
+        let work = tree.marker("work", "work\n");
+        let admin = tree.dir("storage/gitdata/worktrees/wt");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let top = tree.dir("work/repo/.claude/worktrees/wt");
+        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        assert_eq!(
+            find(&top).unwrap(),
+            Lookup {
+                marker: Some((work, "work".into())),
+                repo: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_worktree_of_a_bare_repo_finds_the_repos_marker() {
+        // Kept apart from the repo, so only knowing it's bare, even with
+        // `bare = "true"` quoted, leads to the marker.
+        let tree = Tree::new();
+        let project = tree.marker("project", "work\n");
+        let admin = tree.dir("project/.bare/worktrees/wt");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let config = "[core]\n\tbare = \"true\"\n";
+        fs::write(tree.root.join("project/.bare/config"), config).unwrap();
+        let top = tree.dir("parked/wt");
+        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        assert_eq!(
+            find(&top).unwrap(),
+            Lookup {
+                marker: Some((project, "work".into())),
+                repo: Some(tree.root.join("project/.bare")),
+            }
+        );
+    }
+
+    #[test]
+    fn the_walk_goes_to_a_repo_once() {
+        // `second`'s main checkout is inside a linked worktree of `first`.
+        // Going on to `first` as well could loop: two worktrees can each
+        // hold the other's repo.
+        let tree = Tree::new();
+        tree.marker("", "work\n");
+        let oss = tree.marker("parked", "oss\n");
+        tree.worktree("first", "parked/wt");
+        let top = tree.worktree("parked/wt/second", "elsewhere/wt2");
+        assert_eq!(
+            find(&top).unwrap(),
+            Lookup {
+                marker: Some((oss, "oss".into())),
+                repo: Some(tree.root.join("parked/wt/second")),
+            }
+        );
     }
 
     #[test]
@@ -175,6 +362,17 @@ mod tests {
         let tree = Tree::new();
         let path = tree.dir("x").join(FILE_NAME);
         fs::create_dir(&path).unwrap();
+        assert!(matches!(read(&path), Err(Error::Read { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_rejects_a_pipe_without_waiting() {
+        let tree = Tree::new();
+        let path = tree.dir("x").join(FILE_NAME);
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a valid, NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(matches!(read(&path), Err(Error::Read { .. })));
     }
 
