@@ -23,15 +23,20 @@ pub fn parse(text: &str) -> Option<&str> {
 /// marker that exists but can't be read or names nothing is an error, never
 /// skipped.
 pub fn read(path: &Path) -> Result<Option<String>, Error> {
+    let error = |source| Error::Read {
+        path: path.to_owned(),
+        source,
+    };
+    // Something else at the path, such as a folder or a pipe, which would
+    // keep the read waiting, is an unusable marker.
+    match fs::metadata(path) {
+        Ok(found) if !found.is_file() => return Err(error(io::Error::other("not a file"))),
+        _ => {}
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(Error::Read {
-                path: path.to_owned(),
-                source,
-            });
-        }
+        Err(source) => return Err(error(source)),
     };
     let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8 {
         path: path.to_owned(),
@@ -336,6 +341,17 @@ mod tests {
         let tree = Tree::new();
         let path = tree.dir("x").join(FILE_NAME);
         fs::create_dir(&path).unwrap();
+        assert!(matches!(read(&path), Err(Error::Read { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_rejects_a_pipe_without_waiting() {
+        let tree = Tree::new();
+        let path = tree.dir("x").join(FILE_NAME);
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a valid, NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(matches!(read(&path), Err(Error::Read { .. })));
     }
 

@@ -7,7 +7,7 @@
 //! `cam which --short` runs at every shell prompt.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::platform;
 
@@ -29,9 +29,9 @@ pub fn repo(dir: &Path) -> Option<PathBuf> {
         text.strip_prefix("gitdir: ")?
             .trim_end_matches(['\n', '\r']),
     );
-    let common = read_file(&git_dir.join("commondir"))?;
-    let common =
-        platform::canonicalize(&git_dir.join(common.trim_end_matches(['\n', '\r']))).ok()?;
+    let common = read_file(&local(git_dir.join("commondir"))?)?;
+    let common = git_dir.join(common.trim_end_matches(['\n', '\r']));
+    let common = platform::canonicalize(&local(common)?).ok()?;
     if read_file(&common.join("config")).is_some_and(|config| is_bare(&config)) {
         return Some(common);
     }
@@ -39,6 +39,22 @@ pub fn repo(dir: &Path) -> Option<PathBuf> {
         Some(name) if name == ".git" => common.parent().map(Path::to_owned),
         _ => None,
     }
+}
+
+/// `path`, named by a `.git` file or a `commondir`, when it's on this
+/// machine. On Windows, `\\server\share\…` is a network share, and opening
+/// anything there connects to it, which can hand it the user's Windows
+/// login: a `.git` file in a downloaded folder could name one. So a
+/// worktree kept on a share walks its own parents. A Unix path has no
+/// prefix, so it's always local.
+fn local(path: PathBuf) -> Option<PathBuf> {
+    let local = match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => true,
+    };
+    local.then_some(path)
 }
 
 /// The text of `path` when it's a file, and not, say, a pipe, which would
@@ -64,7 +80,8 @@ fn is_bare(config: &str) -> bool {
         } else if core {
             let (key, value) = line.split_once('=').unwrap_or((line, "true"));
             if key.trim().eq_ignore_ascii_case("bare") {
-                let value = value.trim().to_ascii_lowercase();
+                // git drops the quotes around a value, or a part of one.
+                let value = value.replace('"', "").trim().to_ascii_lowercase();
                 bare = matches!(value.as_str(), "true" | "yes" | "on" | "1");
             }
         }
@@ -133,6 +150,8 @@ mod tests {
         assert!(is_bare("[CORE]\nBare=Yes\n"));
         assert!(is_bare("[core] ; git's own\n  bare = on # set by init\n"));
         assert!(is_bare("[core]\n\tbare\n"));
+        assert!(is_bare("[core]\n\tbare = \"true\"\n"));
+        assert!(is_bare("[core]\n\tbare = \"tr\"ue\n"));
         assert!(is_bare("[core]\nbare = false\n[core]\nbare = true\n"));
         assert!(!is_bare("[core]\n\tbare = false\n"));
         assert!(!is_bare("[core]\nbare = true\nbare = false\n"));
@@ -160,6 +179,46 @@ mod tests {
         let odd = tree.dir("odd");
         fs::write(odd.join(".git"), "not a gitdir line\n").unwrap();
         assert_eq!(repo(&odd), None);
+    }
+
+    #[test]
+    fn a_quoted_bare_counts() {
+        let tree = Tree::new();
+        let admin = tree.dir("project/.bare/worktrees/wt");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let config = "[core]\n\tbare = \"true\"\n";
+        fs::write(tree.root.join("project/.bare/config"), config).unwrap();
+        let top = tree.dir("project/wt");
+        fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        assert_eq!(repo(&top), Some(tree.root.join("project/.bare")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_network_share_is_never_opened() {
+        let tree = Tree::new();
+        for gitdir in [
+            r"\\cam.invalid\share\repo\.git\worktrees\wt",
+            "//cam.invalid/share/repo/.git/worktrees/wt",
+            r"\\?\UNC\cam.invalid\share\repo\.git\worktrees\wt",
+        ] {
+            let top = tree.dir("parked/wt");
+            fs::write(top.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+            assert_eq!(repo(&top), None, "{gitdir}");
+        }
+        // A `commondir` that names one, from a folder on this machine.
+        let top = tree.worktree("code/repo", "parked/other");
+        let admin = tree.root.join("code/repo/.git/worktrees/other");
+        fs::write(admin.join("commondir"), r"\\cam.invalid\share\repo\.git").unwrap();
+        assert_eq!(repo(&top), None);
+    }
+
+    #[test]
+    fn a_local_path_is_kept() {
+        let tree = Tree::new();
+        assert_eq!(local(tree.root.clone()), Some(tree.root.clone()));
+        let relative = PathBuf::from("relative/path");
+        assert_eq!(local(relative.clone()), Some(relative));
     }
 
     #[cfg(unix)]
